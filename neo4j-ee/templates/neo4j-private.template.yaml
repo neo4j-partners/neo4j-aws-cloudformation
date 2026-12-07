@@ -1564,6 +1564,16 @@ Resources:
                   local value="$2"
                   local conf="${NEO4J_CONF:-/etc/neo4j/neo4j.conf}"
                   local key_pattern replacement
+
+                  # server.jvm.additional is the one key Neo4j lets repeat. Each line adds one
+                  # JVM argument, so replacing by key would turn every stock flag into this
+                  # value. Match the whole line and add it only when it is absent.
+                  if [[ "${key}" == "server.jvm.additional" ]]; then
+                    if ! grep -Fxq -- "${key}=${value}" "$conf"; then
+                      echo "${key}=${value}" >> "$conf"
+                    fi
+                    return 0
+                  fi
                   key_pattern=$(printf '%s' "${key}" | sed 's/[][\\.^$*]/\\&/g')
                   replacement=$(printf '%s=%s' "${key}" "${value}" | sed 's/[\\&|]/\\&/g')
                   sed -i.bak "s|^#\{0,1\}${key_pattern}=.*|${replacement}|" "$conf"
@@ -1679,6 +1689,26 @@ Resources:
                     fail "${cypherShell} is missing. The AMI must bake cypher-shell."
                   fi
                   systemctl enable neo4j
+                }
+                configure_restart_policy() {
+                  # The packaged unit sets Restart=on-abnormal, which ignores a non-zero exit
+                  # code. -XX:+ExitOnOutOfMemoryError exits with code 3, so Neo4j would stay
+                  # down after a heap OOM. The ASG health check is EC2-only and never sees it.
+                  # on-failure restarts on any unclean exit. The start limit stops a node that
+                  # cannot start from looping forever. systemctl stop is never restarted.
+                  local dropInDir="${NEO4J_SYSTEMD_DROPIN_DIR:-/etc/systemd/system/neo4j.service.d}"
+                  echo "Configuring the Neo4j restart policy..."
+                  mkdir -p "${dropInDir}"
+                  printf '%s\n' \
+                    '[Unit]' \
+                    'StartLimitIntervalSec=300' \
+                    'StartLimitBurst=5' \
+                    '' \
+                    '[Service]' \
+                    'Restart=on-failure' \
+                    'RestartSec=10' \
+                    > "${dropInDir}/10-restart-policy.conf"
+                  systemctl daemon-reload
                 }
                 set_initial_password() {
                   local initialPassword="$1"
@@ -2129,6 +2159,7 @@ Resources:
                 install_cloudwatch_agent "${stackName}"
                 attach_and_mount_data_volume "${region}" "${_stack_id}" "${_az}" "${_instance_id}" isFirstBoot
                 verify_neo4j_installed
+                configure_restart_policy
                 install_apoc
                 if [[ "${installBloom}" == "true" ]]; then
                   install_plugin Bloom "bloom-plugin-*.jar"

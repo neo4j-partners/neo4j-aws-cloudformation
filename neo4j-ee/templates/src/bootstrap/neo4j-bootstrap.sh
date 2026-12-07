@@ -68,6 +68,7 @@ certificateArn=$(printf '%s' "${certificateArnB64:-}" | base64 -d)
 install_cloudwatch_agent "${stackName}"
 attach_and_mount_data_volume "${region}" "${_stack_id}" "${_az}" "${_instance_id}" isFirstBoot
 verify_neo4j_installed
+configure_restart_policy
 install_apoc
 if [[ "${installBloom}" == "true" ]]; then
   install_plugin Bloom "bloom-plugin-*.jar"

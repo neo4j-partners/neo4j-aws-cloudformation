@@ -74,7 +74,10 @@ Three concrete failure modes from earlier iterations are now closed:
   with keys already present, some uncommented. Neo4j does not reliably resolve
   duplicate keys. Configuration is applied only through `set_neo4j_conf`, which
   uncomments, replaces, or appends a key idempotently. Appending a duplicate of
-  an already-set key is prohibited.
+  an already-set key is prohibited. `server.jvm.additional` is the one key
+  Neo4j lets repeat, because each line adds one JVM argument. `set_neo4j_conf`
+  matches that key by its whole line. It adds a flag once and leaves the
+  packaged JVM flags in place.
 
 The deeper fix is structural: single sources of truth (one base-conf file, one
 shared LaunchTemplate, explicit function contracts) plus contract tests that
@@ -641,7 +644,7 @@ the future control for this path.
 | **AMI** (`marketplace/create-ami.sh`) | OS-level, immutable, Neo4j-independent concerns, plus the pinned Neo4j packages (AD-1) | AMI rebuild + Marketplace submission + instance replacement | OS patches; AWS CLI v2; `python3.11`, `jq`, `openssl`; `amazon-cloudwatch-agent`; `aws-cfn-bootstrap` (`cfn-init`, `cfn-signal`); Neo4j yum repo + GPG key, repo disabled; `neo4j-enterprise` and `cypher-shell` at the pinned `NEO4J_VERSION`, service disabled and never started; `neo4j` system user (uid/gid 500); SSH hardening; IMDSv2 enforcement |
 | **Template** (rendered by `build.py`) | Static Neo4j config and orchestration body as cfn-init metadata on `Neo4jLaunchTemplate`; the per-topology CloudFormation resources | Template update, zero Marketplace churn | `neo4j-base.conf` contents; the inlined bootstrap script; NLB TLS listeners and target groups; ACM `CertificateArn` and `AdvertisedDNS` parameters; the mandatory-TLS Rules; the optional Route 53 private DNS resources (AD-4) |
 | **UserData** (`templates/src/userdata.sh`) | CloudFormation signaling and metadata resolution that cannot be delegated | Template update | IMDSv2 token + instance-id/AZ fetch; stack-id and logical-id tag lookups; admin and application password fetch from Secrets Manager; `cfn-init`; export of runtime env vars; bootstrap invocation; unset of both passwords; `cfn-signal`; ERR trap |
-| **Bootstrap** (`templates/src/bootstrap/neo4j-bootstrap.sh` + partials) | Boot-time install verification, plugin install, configuration application, security assertion, service start | Template update | `verify_neo4j_installed`, `install_apoc`, `install_plugin`; `apply_base_conf`; runtime overlay functions including `configure_tls` (AD-4); `assert_security_invariant`; `start_neo4j`; `create_app_user` (AD-6) |
+| **Bootstrap** (`templates/src/bootstrap/neo4j-bootstrap.sh` + partials) | Boot-time install verification, plugin install, configuration application, security assertion, service start | Template update | `verify_neo4j_installed`, `configure_restart_policy`, `install_apoc`, `install_plugin`; `apply_base_conf`; runtime overlay functions including `configure_tls` (AD-4); `assert_security_invariant`; `start_neo4j`; `create_app_user` (AD-6) |
 
 The AMI carries no project-authored Neo4j configuration key, no value, and no
 conf-mutating logic. The only `neo4j.conf` on the image is the package
@@ -663,6 +666,28 @@ node:
 Hume's `demo/spine/seed_nodes.py` is a known consumer of both paths. Moving either
 path is a breaking change. It needs a notice to consumers before the AMI
 ships. No other path on the node is part of the contract.
+
+### Neo4j service restart policy
+
+The packaged `neo4j.service` sets `Restart=on-abnormal`. That policy restarts
+after a signal or a timeout and ignores a non-zero exit code.
+`configure_memory_recommendation` applies the `-XX:+ExitOnOutOfMemoryError`
+flag that `neo4j-admin` recommends, and the JVM then exits with code 3 on a
+heap OOM. The node ASGs use `HealthCheckType: EC2`, so a stopped Neo4j on a
+healthy instance is never replaced. Together these left Neo4j down after a
+heap OOM until an operator started it.
+
+`configure_restart_policy` writes a systemd drop-in at
+`/etc/systemd/system/neo4j.service.d/10-restart-policy.conf` before
+`start_neo4j`. It sets `Restart=on-failure` with `RestartSec=10`, and a start
+limit of 5 starts in 300 seconds. A node that cannot start stops retrying and
+stays `failed`. `systemctl stop neo4j` is never restarted.
+
+The drop-in is a systemd unit override, the mechanism the Neo4j operations
+manual documents for service customization. It is unrelated to the rejected
+Neo4j `conf.d` mechanism in section 8. It lives in the bootstrap because the
+unit belongs to Neo4j, so Placement Decision Rule branch 3 does not apply, and
+a change to it stays a template update.
 
 ---
 

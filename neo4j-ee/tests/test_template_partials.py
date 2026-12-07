@@ -216,6 +216,37 @@ class ShellPartialTests(unittest.TestCase):
             ],
         )
 
+    def test_set_neo4j_conf_adds_jvm_option_without_replacing_others(self) -> None:
+        # server.jvm.additional repeats: each line is one JVM argument. The
+        # setter must keep every other line with that key, add the new value
+        # once, and leave commented defaults alone.
+        conf = self.tmp / "neo4j.conf"
+        stock = [
+            "server.jvm.additional=-XX:+UseG1GC",
+            "# server.jvm.additional=-XX:+ExitOnOutOfMemoryError",
+            "server.jvm.additional=-Djdk.tls.ephemeralDHKeySize=2048",
+            "#server.jvm.additional=-XX:MaxMetaspaceSize=1024m",
+        ]
+        conf.write_text("\n".join(stock) + "\n")
+
+        result = self.run_shell(
+            f"""
+            set -euo pipefail
+            export NEO4J_CONF="{conf}"
+            source "{PARTIALS / 'set-neo4j-conf.sh'}"
+            set_neo4j_conf server.jvm.additional -XX:+ExitOnOutOfMemoryError
+            set_neo4j_conf server.jvm.additional -XX:+ExitOnOutOfMemoryError
+            set_neo4j_conf server.jvm.additional -XX:+UseG1GC
+            """
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            conf.read_text().splitlines(),
+            [*stock, "server.jvm.additional=-XX:+ExitOnOutOfMemoryError"],
+        )
+        self.assertFalse((self.tmp / "neo4j.conf.bak").exists())
+
     def test_fetch_and_install_license_writes_secret_with_restricted_mode(self) -> None:
         self.write_stub(
             "aws",
@@ -361,6 +392,54 @@ class ShellPartialTests(unittest.TestCase):
             [
                 "server.memory.heap.initial_size=4g",
                 "server.memory.heap.max_size=4g",
+            ],
+        )
+
+    def test_configure_memory_recommendation_keeps_stock_jvm_flags(self) -> None:
+        # neo4j-admin recommends server.jvm.additional=-XX:+ExitOnOutOfMemoryError
+        # next to the memory sizes. Applying it must not overwrite the JVM
+        # flags the package ships, and a second run must change nothing.
+        self.write_stub(
+            "neo4j-admin",
+            "printf '%s\\n' '# Memory settings recommendation:' "
+            "'server.memory.heap.initial_size=1900m' "
+            "'server.memory.heap.max_size=1900m' "
+            "'server.memory.pagecache.size=526100k' "
+            "'server.jvm.additional=-XX:+ExitOnOutOfMemoryError'\n",
+        )
+        conf = self.tmp / "neo4j.conf"
+        stock_flags = [
+            "server.jvm.additional=-XX:+UseG1GC",
+            "server.jvm.additional=-XX:+DisableExplicitGC",
+            "# server.jvm.additional=-XX:+ExitOnOutOfMemoryError",
+            "server.jvm.additional=-Djdk.tls.ephemeralDHKeySize=2048",
+            "server.jvm.additional=--add-opens=java.base/java.nio=ALL-UNNAMED",
+        ]
+        conf.write_text(
+            "\n".join(["#server.memory.heap.initial_size=512m", *stock_flags]) + "\n"
+        )
+
+        result = self.run_shell(
+            f"""
+            set -euo pipefail
+            export NEO4J_CONF="{conf}"
+            source "{PARTIALS / 'set-neo4j-conf.sh'}"
+            source "{PARTIALS / 'configure-neo4j.sh'}"
+            {self.fail_function()}
+            configure_memory_recommendation
+            configure_memory_recommendation
+            """
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            conf.read_text().splitlines(),
+            [
+                "server.memory.heap.initial_size=1900m",
+                *stock_flags,
+                "server.memory.heap.max_size=1900m",
+                "server.memory.pagecache.size=526100k",
+                "server.jvm.additional=-XX:+ExitOnOutOfMemoryError",
             ],
         )
 
@@ -1058,6 +1137,45 @@ class ShellPartialTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("set-initial-password", self.command_log.read_text())
         self.assertIn("service neo4j start", self.command_log.read_text())
+
+    def test_configure_restart_policy_writes_drop_in_and_reloads(self) -> None:
+        # The packaged unit uses Restart=on-abnormal, which leaves Neo4j down
+        # after the exit code 3 of -XX:+ExitOnOutOfMemoryError. The drop-in
+        # restarts on any unclean exit and bounds a crash loop.
+        self.write_stub("systemctl", "echo \"systemctl $*\" >> \"$COMMAND_LOG\"\n")
+        drop_in_dir = self.tmp / "neo4j.service.d"
+
+        result = self.run_shell(
+            f"""
+            set -euo pipefail
+            export NEO4J_SYSTEMD_DROPIN_DIR="{drop_in_dir}"
+            source "{PARTIALS / 'install-neo4j.sh'}"
+            {self.fail_function()}
+            configure_restart_policy
+            configure_restart_policy
+            """
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [path.name for path in drop_in_dir.iterdir()], ["10-restart-policy.conf"]
+        )
+        self.assertEqual(
+            (drop_in_dir / "10-restart-policy.conf").read_text().splitlines(),
+            [
+                "[Unit]",
+                "StartLimitIntervalSec=300",
+                "StartLimitBurst=5",
+                "",
+                "[Service]",
+                "Restart=on-failure",
+                "RestartSec=10",
+            ],
+        )
+        self.assertEqual(
+            self.command_log.read_text().splitlines(),
+            ["systemctl daemon-reload", "systemctl daemon-reload"],
+        )
 
     def test_set_initial_password_failure_fails_closed_and_removes_file(self) -> None:
         self.write_stub(
@@ -1763,6 +1881,7 @@ class RenderedTemplateContractTests(unittest.TestCase):
             "attach_and_mount_data_volume",
             "fetch_and_install_license",
             "verify_neo4j_installed",
+            "configure_restart_policy",
             "start_neo4j",
             "install_apoc",
             "install_plugin",
@@ -2007,6 +2126,15 @@ class RenderedTemplateContractTests(unittest.TestCase):
                         assert_pos,
                         f"{name}: {fn} called after assert_security_invariant",
                     )
+
+    def test_restart_policy_configured_before_neo4j_starts(self) -> None:
+        # The drop-in only takes effect for a start that follows it.
+        for name, template in self.templates.items():
+            with self.subTest(template=name):
+                self.assertLess(
+                    self._invocation_pos(template, "configure_restart_policy"),
+                    self._invocation_pos(template, "start_neo4j"),
+                )
 
     def test_runtime_overlay_functions_called_with_expected_arguments(self) -> None:
         patterns = (
