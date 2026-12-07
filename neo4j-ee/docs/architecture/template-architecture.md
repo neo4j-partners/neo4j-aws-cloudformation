@@ -689,6 +689,15 @@ Neo4j `conf.d` mechanism in section 8. It lives in the bootstrap because the
 unit belongs to Neo4j, so Placement Decision Rule branch 3 does not apply, and
 a change to it stays a template update.
 
+`neo4j-base.conf` also sets `-XX:+HeapDumpOnOutOfMemoryError` with
+`-XX:HeapDumpPath=/var/log/neo4j/heap-dump.hprof`. The JVM writes the dump
+before `-XX:+ExitOnOutOfMemoryError` ends the process, so the cause of a heap
+OOM can be found afterwards. The file name is fixed, and the JVM does not
+overwrite an existing dump. A restart loop therefore keeps one dump at most.
+An operator copies the dump off the node and deletes it to capture the next
+one. A dump can be as large as the heap, and `/var/log/neo4j` is on the 20 GB
+root volume.
+
 ---
 
 ## 7. The Security Invariant and Defense in Depth

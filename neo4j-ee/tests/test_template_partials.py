@@ -1528,6 +1528,43 @@ class ShellPartialTests(unittest.TestCase):
         self.assertNotIn("# a comment", set_log.read_text())
         self.assertEqual(len(lines), 3)
 
+    def test_apply_base_conf_adds_jvm_options_and_keeps_stock_flags(self) -> None:
+        # The base conf carries server.jvm.additional lines. Applying it with
+        # the real setter must add each one once and keep the packaged flags.
+        conf = self.tmp / "neo4j.conf"
+        stock = [
+            "server.jvm.additional=-XX:+UseG1GC",
+            "# server.jvm.additional=-XX:+ExitOnOutOfMemoryError",
+            "server.jvm.additional=-XX:+DisableExplicitGC",
+        ]
+        conf.write_text("\n".join(stock) + "\n")
+
+        result = self.run_shell(
+            f"""
+            set -euo pipefail
+            export NEO4J_CONF="{conf}"
+            export NEO4J_BASE_CONF="{SRC / 'neo4j-base.conf'}"
+            source "{PARTIALS / 'set-neo4j-conf.sh'}"
+            source "{PARTIALS / 'configure-neo4j.sh'}"
+            {self.fail_function()}
+            apply_base_conf
+            apply_base_conf
+            """
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = conf.read_text().splitlines()
+        self.assertEqual(lines[: len(stock)], stock)
+        self.assertEqual(
+            [ln for ln in lines if ln.startswith(f"{_JVM_ADDITIONAL_KEY}=")],
+            [
+                "server.jvm.additional=-XX:+UseG1GC",
+                "server.jvm.additional=-XX:+DisableExplicitGC",
+                *(f"{_JVM_ADDITIONAL_KEY}={opt}" for opt in _EXPECTED_BASE_JVM_OPTIONS),
+            ],
+        )
+        self.assertEqual(len(lines), len(set(lines)))
+
     def test_apply_base_conf_fails_on_malformed_line(self) -> None:
         for bad in ("no_equals_here", "=empty_key"):
             with self.subTest(bad=bad):
@@ -1732,6 +1769,14 @@ _EXPECTED_BASE_CONF = {
     "dbms.databases.seed_from_uri_providers": "CloudSeedProvider,ServerSeedProvider",
 }
 
+# server.jvm.additional is the one key that repeats, so the base conf owns a
+# list of JVM options instead of a single value.
+_JVM_ADDITIONAL_KEY = "server.jvm.additional"
+_EXPECTED_BASE_JVM_OPTIONS = [
+    "-XX:+HeapDumpOnOutOfMemoryError",
+    "-XX:HeapDumpPath=/var/log/neo4j/heap-dump.hprof",
+]
+
 
 class Neo4jBaseConfTests(unittest.TestCase):
     @classmethod
@@ -1744,8 +1789,19 @@ class Neo4jBaseConfTests(unittest.TestCase):
         ]
 
     def test_every_expected_key_present_with_correct_value(self) -> None:
-        parsed = dict(ln.split("=", 1) for ln in self.lines)
+        pairs = [ln.split("=", 1) for ln in self.lines]
+        parsed = {key: value for key, value in pairs if key != _JVM_ADDITIONAL_KEY}
         self.assertEqual(parsed, _EXPECTED_BASE_CONF)
+
+    def test_jvm_options_are_exactly_as_specified(self) -> None:
+        # The heap dump is written before -XX:+ExitOnOutOfMemoryError ends the
+        # JVM. The fixed file name keeps one dump at most on the root volume.
+        options = [
+            ln.split("=", 1)[1]
+            for ln in self.lines
+            if ln.split("=", 1)[0] == _JVM_ADDITIONAL_KEY
+        ]
+        self.assertEqual(options, _EXPECTED_BASE_JVM_OPTIONS)
 
     def test_security_invariant_key_is_present_and_non_empty(self) -> None:
         parsed = dict(ln.split("=", 1) for ln in self.lines)
@@ -1755,9 +1811,12 @@ class Neo4jBaseConfTests(unittest.TestCase):
             self.assertIn(cidr, value)
 
     def test_no_key_appears_more_than_once(self) -> None:
-        # Neo4j strict validation refuses to start on a duplicate key
-        # (only server.jvm.additional may repeat, and the base file has none).
-        keys = [ln.split("=", 1)[0] for ln in self.lines]
+        # Neo4j strict validation refuses to start on a duplicate key. Only
+        # server.jvm.additional may repeat, and no JVM option may repeat.
+        keys = [
+            ln if ln.split("=", 1)[0] == _JVM_ADDITIONAL_KEY else ln.split("=", 1)[0]
+            for ln in self.lines
+        ]
         dupes = sorted({k for k in keys if keys.count(k) > 1})
         self.assertEqual(dupes, [], f"duplicate keys in neo4j-base.conf: {dupes}")
 
